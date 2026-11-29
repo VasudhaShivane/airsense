@@ -1,0 +1,13 @@
+# OPTIONAL second deployment target: Google App Engine (standard). Same API code.
+# Deploy from the repo root:  gcloud app deploy deploy/appengine/app.yaml
+# (copy requirements-api.txt to ./requirements.txt first: App Engine looks for that name)
+runtime: python311
+entrypoint: gunicorn -k uvicorn.workers.UvicornWorker -w 2 -b :$PORT airsense.api.main:app
+instance_class: F1            # smallest instance, inside the free daily quota
+automatic_scaling:
+  max_instances: 2
+env_variables:
+  PYTHONPATH: "src"
+  DATA_BACKEND: "bigquery"
+  BQ_DATASET: "airsense"
+  REDIS_URL: ""

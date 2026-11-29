@@ -1,0 +1,4 @@
+# Extra libraries installed ON TOP of the official Airflow image
+deltalake==0.20.1
+google-cloud-bigquery==3.25.0
+db-dtypes==1.3.0

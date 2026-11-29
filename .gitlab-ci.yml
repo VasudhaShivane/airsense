@@ -1,0 +1,63 @@
+# GitLab CI/CD (free tier). Pipeline: lint -> test -> validate DAGs -> build -> deploy
+# Set these in GitLab > Settings > CI/CD > Variables:
+#   GCP_PROJECT, GCP_REGION (e.g. asia-south1), GCP_SA_KEY (type: File, service-account JSON)
+stages: [lint, test, validate, build, deploy]
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  IMAGE: "$GCP_REGION-docker.pkg.dev/$GCP_PROJECT/airsense/api:$CI_COMMIT_SHORT_SHA"
+
+cache:
+  paths: [.cache/pip]
+
+lint:
+  stage: lint
+  image: python:3.11-slim
+  script:
+    - pip install ruff==0.6.9
+    - ruff check src tests airflow
+
+unit-tests:
+  stage: test
+  image: python:3.11-bookworm
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq openjdk-17-jre-headless   # Spark needs Java
+    - pip install -r requirements-dev.txt
+  script:
+    - PYTHONPATH=src pytest -q --junitxml=report.xml
+  artifacts:
+    when: always
+    reports: {junit: report.xml}
+
+validate-dags:
+  stage: validate
+  image: apache/airflow:2.9.3
+  script:
+    - pip install -q -r requirements-airflow.txt
+    - >
+      PYTHONPATH=src python -c "
+      from airflow.models import DagBag;
+      bag = DagBag('airflow/dags', include_examples=False);
+      assert not bag.import_errors, bag.import_errors;
+      assert 'airsense_batch' in bag.dags; print('DAGs OK')"
+
+build-image:
+  stage: build
+  image: google/cloud-sdk:slim
+  rules: [{if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'}]
+  script:
+    - gcloud auth activate-service-account --key-file="$GCP_SA_KEY"
+    - gcloud config set project "$GCP_PROJECT"
+    - gcloud builds submit --tag "$IMAGE" .      # Cloud Build: ~120 free build-minutes/day
+
+deploy-cloud-run:
+  stage: deploy
+  image: google/cloud-sdk:slim
+  rules: [{if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH', when: manual}]   # a human clicks "deploy"
+  environment: {name: production}
+  script:
+    - gcloud auth activate-service-account --key-file="$GCP_SA_KEY"
+    - >
+      gcloud run deploy airsense-api --image "$IMAGE" --project "$GCP_PROJECT" --region "$GCP_REGION"
+      --allow-unauthenticated --min-instances 0 --max-instances 3 --memory 512Mi
+      --set-env-vars "DATA_BACKEND=bigquery,BQ_PROJECT=$GCP_PROJECT,BQ_DATASET=airsense,REDIS_URL="

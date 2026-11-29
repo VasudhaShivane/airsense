@@ -1,0 +1,10 @@
+# Image for the producer and the Spark streaming jobs (needs Java for Spark)
+FROM python:3.11-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends openjdk-17-jre-headless procps \
+    && rm -rf /var/lib/apt/lists/*
+ENV PYTHONUNBUFFERED=1 PYTHONPATH=/app/src HOME=/tmp IVY_DIR=/tmp/.ivy2
+WORKDIR /app
+COPY requirements-stream.txt .
+RUN pip install --no-cache-dir -r requirements-stream.txt
+COPY src ./src
+COPY config ./config

@@ -1,0 +1,110 @@
+# Everything runs on your laptop with free software.
+# Start in layers (see Makefile) so you never need more RAM than you have.
+x-stream: &stream
+  build: {context: ., dockerfile: Dockerfile.stream}
+  user: "50000:0"
+  env_file: [.env]
+  environment: &stream-env
+    KAFKA_BOOTSTRAP: redpanda:9092
+    LAKEHOUSE_PATH: /data/lakehouse
+    CHECKPOINT_PATH: /data/checkpoints
+  volumes: [ "./data:/data", "ivy_cache:/tmp/.ivy2" ]
+  depends_on: {redpanda: {condition: service_healthy}}
+
+x-api: &api
+  build: {context: ., dockerfile: Dockerfile}
+  environment:
+    LAKEHOUSE_PATH: /data/lakehouse
+    DATA_BACKEND: delta
+    REDIS_URL: redis://redis:6379/0
+    CACHE_TTL_SECONDS: "30"
+  volumes: ["./data:/data:ro"]
+  depends_on: [redis]
+
+services:
+  # ---- the message bus (Kafka-compatible, single small binary) ----
+  redpanda:
+    image: redpandadata/redpanda:v23.3.13
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=512M
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+    ports: ["19092:19092"]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    ports: ["6379:6379"]
+
+  postgres:            # stands in for Cloud SQL (Cloud SQL has no free tier)
+    image: postgres:16-alpine
+    environment: {POSTGRES_USER: airsense, POSTGRES_PASSWORD: airsense, POSTGRES_DB: airsense}
+    volumes: ["pg_data:/var/lib/postgresql/data", "./sql/postgres_init.sql:/docker-entrypoint-initdb.d/init.sql:ro"]
+    ports: ["5432:5432"]
+
+  # ---- streaming side ----
+  producer:
+    <<: *stream
+    command: ["python", "-m", "airsense.producer.open_meteo_producer", "--mode", "replay", "--days", "3", "--chaos"]
+    profiles: ["producer"]
+
+  producer-live:
+    <<: *stream
+    command: ["python", "-m", "airsense.producer.open_meteo_producer", "--mode", "live", "--poll", "300"]
+    profiles: ["producer-live"]
+
+  spark:
+    <<: *stream
+    command: ["python", "-m", "airsense.spark.run_all"]
+    mem_limit: 3g
+
+  # ---- serving side: 3 API copies behind nginx ----
+  api1: {<<: *api, hostname: api1}
+  api2: {<<: *api, hostname: api2}
+  api3: {<<: *api, hostname: api3}
+
+  nginx:
+    image: nginx:1.27-alpine
+    volumes: ["./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["8080:80"]
+    depends_on: [api1, api2, api3]
+
+  # ---- orchestration ----
+  airflow:
+    build: {context: ., dockerfile: Dockerfile.airflow}
+    command: standalone
+    env_file: [.env]
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airsense:airsense@postgres:5432/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      PYTHONPATH: /opt/airflow/src
+      LAKEHOUSE_PATH: /data/lakehouse
+      AUDIT_DB_URL: postgresql+psycopg2://airsense:airsense@postgres:5432/airsense
+      BQ_PROJECT: ${BQ_PROJECT:-}
+      BQ_DATASET: ${BQ_DATASET:-airsense}
+      BQ_ENABLED: ${BQ_ENABLED:-false}
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/gcp-key.json
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
+      - ./data:/data
+      - ./secrets:/secrets:ro
+    ports: ["8081:8080"]
+    depends_on: [postgres]
+    profiles: ["orchestrate"]
+
+volumes:
+  ivy_cache:
+  pg_data:
