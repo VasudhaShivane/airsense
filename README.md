@@ -213,79 +213,217 @@ Audit table creation; analytics views (worst cities, daily alert counts, polluti
 
 ---
 
-## 7. How to run it (all free)
+## 7. Run the project from scratch (Windows PowerShell)
 
-### 7.1 Install once
-1. **Docker Desktop** (free for personal use). Give it **at least 6 GB RAM** (Settings -> Resources).
-2. **Git**. 3. (Optional, for running tests outside Docker) **Python 3.11 + Java 17**.
-4. On Windows use **WSL2** or Git Bash so `make` works; otherwise run the `docker compose` commands shown in the Makefile by hand.
+This is the recommended first run for Windows. These instructions use PowerShell commands directly, so you do not need `make`, WSL, or Git Bash. Run commands in order. Unless a step says to open another terminal, use the same PowerShell window and make sure its current folder is the repository root (the folder containing `docker-compose.yml`).
 
-### 7.2 Start
-```bash
-git clone <your-repo-url> airsense && cd airsense
-make init          # creates data folders, copies .env
-make infra         # Redpanda + Redis + Postgres
-make stream        # builds image, starts Spark (Bronze/Silver/Gold). First run downloads JARs: 2-5 min
-make logs          # wait until you see queries running (Ctrl+C to leave logs)
+### 7.1 Install and start the prerequisites
+
+1. Install **Docker Desktop** and start it. Wait until Docker Desktop says its engine is running. In Docker Desktop settings, allocate at least **6 GB RAM**; Spark can be slow or exit if Docker has too little memory.
+2. Install **Git** if you still need to clone the repository.
+3. Python 3.11 and Java 17 are only needed if you want to run the test suite directly on Windows. The main pipeline runs in Docker and includes its own Python and Java.
+
+Open PowerShell and change to the repository folder. Use your actual folder path if it differs:
+
+```powershell
+cd D:\Final_project_self\airsense
 ```
-In a **second terminal**:
-```bash
-make replay        # sends 3 days x 10 cities through the pipeline, with duplicates + bad records
+
+Confirm that Docker commands work and that you are in the right folder:
+
+```powershell
+docker --version
+docker compose version
+Get-ChildItem docker-compose.yml
 ```
-### 7.3 Look inside the lakehouse
-```bash
-docker compose exec spark python - <<'PY'
-from airsense.spark.session import get_spark
-from airsense.config import get_settings
-s, sp = get_settings(), get_spark("peek")
-for t in [("bronze","air_quality_raw"),("silver","air_quality"),("silver","quarantine"),("gold","city_latest"),("gold","alerts")]:
-    df = sp.read.format("delta").load(s.table(*t)); print(t, df.count())
-sp.read.format("delta").load(s.table("silver","quarantine")).show(5, False)
-PY
+
+The first two commands report the installed Docker versions. The last command should show `docker-compose.yml`; if it cannot find that file, `cd` to the cloned repository before continuing.
+
+### 7.2 Create local configuration and data folders
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+New-Item -ItemType Directory -Force -Path data/lakehouse, data/checkpoints, secrets | Out-Null
 ```
-Expected: Bronze count > Silver count (duplicates + bad rows removed); quarantine shows reasons like `pm2_5_out_of_range`; Silver has **no duplicate** `(city, observed_at)`.
 
-### 7.4 Start the API + load balancer
-```bash
-make serve
-curl -i http://localhost:8080/aqi/latest/Delhi     # note X-Served-By and X-Cache: MISS
-curl -i http://localhost:8080/aqi/latest/Delhi     # now X-Cache: HIT
-for i in 1 2 3 4 5 6; do curl -s -o /dev/null -D - http://localhost:8080/health | grep -i x-served-by; done   # rotates api1/api2/api3
+The first command creates `.env` from the example only if you do not already have one. The local demo uses the defaults and does **not** need Google Cloud credentials. The second command creates folders where Spark stores its Delta tables and checkpoints; `secrets` is only needed for optional cloud credentials.
+
+### 7.3 Start the supporting services
+
+```powershell
+docker compose up -d redpanda redis postgres
+docker compose ps
 ```
-Open http://localhost:8080/docs for the interactive API page.
-**Failure demo (great for interviews):** `docker compose stop api2` then repeat the loop - traffic continues on api1/api3. `docker compose stop redis` - API still answers.
 
-### 7.5 Airflow
-```bash
-make orchestrate
-docker compose exec airflow cat /opt/airflow/standalone_admin_password.txt   # password for user "admin"
+`up` creates and starts the containers; `-d` leaves them running in the background. Redpanda is the Kafka-compatible message queue, Redis is the API cache, and PostgreSQL supports the optional Airflow/audit setup. Wait until Redpanda shows `healthy` in `docker compose ps` before continuing.
+
+### 7.4 Start Spark before sending data
+
+```powershell
+docker compose up -d --build spark
+docker compose logs -f spark
 ```
-Open http://localhost:8081, un-pause `airsense_batch`, click **Trigger**. Check the audit trail:
-`docker compose exec postgres psql -U airsense -c "select task,status,rows_checked from pipeline_audit order by id desc limit 10;"`
 
-### 7.6 Real-time mode
-`make live` polls the API every 5 minutes (Open-Meteo updates hourly, so repeated identical observations are exactly the duplicates Silver removes).
+The first command builds the stream image and starts Spark's Bronze, Silver, and Gold jobs. On the first run, Docker downloads PySpark and Spark downloads Delta/Kafka JARs, so this may take several minutes. The second command follows Spark's logs so you can see startup errors. Once Spark is running, press **Ctrl+C** to stop following the logs; this does **not** stop the Spark container.
 
-### 7.7 Optional: BigQuery (free sandbox)
-1. Go to console.cloud.google.com -> create a project -> BigQuery -> use the **sandbox** (no card).
-2. IAM -> Service Accounts -> create one with roles **BigQuery Data Editor** and **BigQuery Job User** -> Keys -> JSON. Save as `secrets/gcp-key.json` (never commit it; it is in `.gitignore`).
-3. Edit `.env`: `BQ_PROJECT=your-project-id`, `BQ_ENABLED=true`. Restart Airflow: `make orchestrate`. Trigger the DAG: tables appear in dataset `airsense`.
-4. Paste `sql/bigquery_views.sql` (replace `YOUR_PROJECT`) in the BigQuery console, then build a free **Looker Studio** dashboard on the views.
+Check that Spark is still running:
 
-### 7.8 Optional: deploy API to Cloud Run
-1. Enable billing (free tier covers this; add a budget alert), enable APIs: Cloud Run, Cloud Build, Artifact Registry.
-2. `gcloud artifacts repositories create airsense --repository-format=docker --location=asia-south1`
-3. Push the repo to GitLab. Add CI variables `GCP_PROJECT`, `GCP_REGION`, `GCP_SA_KEY` (File). The service account needs roles Cloud Build Editor, Artifact Registry Writer, Cloud Run Admin, Service Account User.
-4. Push to `main`: lint, tests and DAG validation run automatically, the image builds, then you click **deploy-cloud-run** (manual gate). The service uses `DATA_BACKEND=bigquery` and no Redis.
-5. App Engine alternative: copy `requirements-api.txt` to `requirements.txt` and run `gcloud app deploy deploy/appengine/app.yaml`.
-
-### 7.9 Tests and cleanup
-```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements-dev.txt
-make test && make lint
-make down          # stop;  make clean  # stop + delete data
+```powershell
+docker compose ps spark
 ```
+
+The `STATUS` should say `Up`. Spark starts Bronze first, then waits about 20 seconds before starting Silver and Gold. On a first run or a low-memory computer, table creation and the first batches can take longer. Leave this PowerShell window available for later log checks.
+
+### 7.5 Send the sample readings
+
+Open a **second PowerShell window**, change to the same repository folder, and run:
+
+```powershell
+cd D:\Final_project_self\airsense
+docker compose --profile producer run --rm --build producer
+```
+
+This runs the one-shot replay producer. It fetches up to three days of historical air-quality data for the configured cities from Open-Meteo and sends it to Redpanda. The Compose producer also enables `--chaos`: some messages are duplicated or deliberately malformed so Silver can demonstrate deduplication and quarantine. `--rm` removes the temporary producer container after it finishes; it does not remove your data.
+
+The producer prints `replay finished` when publishing is complete. It is normal for the producer command to finish while Spark continues running. Spark reads the queued messages and writes them through Bronze, Silver, and Gold. Check progress from either PowerShell window:
+
+```powershell
+docker compose ps spark
+docker compose logs --tail 80 spark
+```
+
+### 7.6 Start the API after Spark has created its tables
+
+When Spark is `Up` and has had time to process the replay, run:
+
+```powershell
+docker compose up -d --build api1 api2 api3 nginx
+docker compose ps
+```
+
+This starts three copies of the FastAPI service and nginx, which routes requests between them. The API reads the Gold Delta tables created by Spark. Starting it before those tables exist can make data requests fail even though `/health` works.
+
+In this checkout, nginx uses **host port 8082** because port 8080 was already occupied. Open these URLs:
+
+| URL | What it is |
+|---|---|
+| http://localhost:8082/docs | Interactive Swagger API page |
+| http://localhost:8082/health | API and Redis health check |
+| http://localhost:8082/aqi/latest | Latest reading for every city |
+| http://localhost:8082/aqi/latest/Delhi | Latest reading for Delhi |
+
+If your `docker-compose.yml` maps nginx as `8080:80` instead, replace `8082` with `8080` in the URLs and commands below. The number before `:80` is the host port used in your browser; `80` is nginx's port inside its container.
+
+### 7.7 Use Swagger to test the API
+
+Open **http://localhost:8082/docs**. Swagger is generated from the FastAPI code. It documents the API and lets you send real HTTP requests in the browser; it is not a form for inserting sample records. This project exposes read-only `GET` endpoints, so you do not need to enter a request body.
+
+For each test: expand the endpoint row, click **Try it out**, fill in the parameter if it has one, click **Execute**, then inspect **Server response**. Check both the status code and the JSON body.
+
+1. **Health:** expand `GET /health`, click **Try it out**, then **Execute**. Expected status: `200`. Example response:
+
+   ```json
+   {"status":"ok","redis":true,"backend":"delta"}
+   ```
+
+   This confirms the API process is responding, Redis is reachable, and local Delta files are the selected backend. It does not by itself prove that Spark has produced readings.
+
+2. **One city's latest reading:** expand `GET /aqi/latest/{city}`, enter `Delhi` in the `city` field, then execute. Expected status: `200` and one JSON object. A response observed during a local replay was:
+
+   ```json
+   {
+     "city": "Delhi",
+     "state": "Delhi",
+     "observed_at": "2026-11-29T09:00:00.000Z",
+     "pm2_5": 65.4,
+     "pm10": 67.3,
+     "no2": 16.6,
+     "o3": 197.0,
+     "aqi_pm25": 158,
+     "aqi_category": "Unhealthy",
+     "risk_score": 50.4,
+     "risk_level": "High",
+     "updated_at": "2026-11-29T09:35:49.140Z"
+   }
+   ```
+
+   Your measurements and timestamps will differ because they come from the live Open-Meteo history available when you run the producer. The API returns the latest processed record, not a fixed fixture.
+
+3. **All cities:** expand `GET /aqi/latest`, then execute without parameters. Expected status: `200` and a JSON array, normally one latest record per configured city.
+
+4. **Trend:** expand `GET /aqi/{city}/trend`, enter `Delhi` for `city` and `3` for `hours`, then execute. Expected status: `200` and an array of up to three six-hour windows. Each row includes `window_start`, `window_end`, `avg_pm2_5`, `max_pm2_5`, `avg_aqi`, `max_aqi`, and `readings`. `hours` accepts values from 1 through 168. For example, `hours=0` should return `422`, meaning the API rejected an invalid parameter.
+
+5. **Alerts:** expand `GET /alerts`, set `limit` to `5`, and execute. Expected status: `200` and an array of up to five recent alerts. If no reading meets the alert thresholds, an empty array is valid.
+
+Swagger also displays response headers. `X-Served-By` shows which API replica answered (`api1`, `api2`, or `api3`). `X-Cache` is normally `MISS` the first time and `HIT` for a repeated request within the 30-second cache period. Header names may be shown in lowercase by the browser.
+
+You can make the same checks from PowerShell without Swagger. Use `curl.exe` (not `curl`, which may be a PowerShell alias):
+
+```powershell
+curl.exe -i http://localhost:8082/health
+curl.exe -i http://localhost:8082/aqi/latest/Delhi
+curl.exe -i http://localhost:8082/aqi/latest
+curl.exe -i "http://localhost:8082/aqi/Delhi/trend?hours=3"
+curl.exe -i "http://localhost:8082/alerts?limit=5"
+```
+
+`-i` includes the HTTP status and headers as well as the response body. The expected result is `200 OK` with JSON for a successful request. A city not present in the data returns `404`; invalid query parameters return `422`. A `500` on a data endpoint usually means Spark has not created the Gold table yet; check Spark's status and logs before blaming Swagger.
+
+### 7.8 Understand what the sample run should produce
+
+The data path is **Open-Meteo producer -> Redpanda/Kafka -> Bronze -> Silver -> Gold -> API**. Bronze keeps raw messages. Silver parses and validates them, calculates AQI, removes duplicate city/time readings, and sends invalid records to quarantine. Gold prepares the latest reading per city, rolling-window statistics, and alerts. Swagger only calls the final API; it does not run these pipeline steps for you.
+
+For a successful replay, Bronze should contain more records than Silver because it preserves duplicates and malformed messages. Quarantine should contain rejected rows. Gold latest should contain one row per city once all cities have readings. Trend and alert arrays depend on the readings and processing progress, so their exact values and counts can differ between runs.
+
+### 7.9 Optional: Airflow and live mode
+
+Start Airflow only after the default pipeline works:
+
+```powershell
+docker compose --profile orchestrate up -d --build airflow
+docker compose exec airflow cat /opt/airflow/standalone_admin_password.txt
+```
+
+Open **http://localhost:8081** and sign in as `admin` using the password printed by the second command. Unpause the `airsense_batch` DAG and trigger it. Airflow is optional for testing the API and local replay.
+
+For continuous polling instead of a one-time replay, run:
+
+```powershell
+docker compose --profile producer-live up -d --build producer-live
+```
+
+This polls Open-Meteo every five minutes. Stop that producer with `docker compose --profile producer-live stop producer-live`.
+
+### 7.10 Optional: BigQuery and cloud deployment
+
+BigQuery and cloud deployment are not required for the local demo. For BigQuery's free sandbox, create a GCP project and service account, save its JSON key as `secrets/gcp-key.json`, then set `BQ_PROJECT=your-project-id` and `BQ_ENABLED=true` in `.env`. Restart Airflow with `docker compose --profile orchestrate up -d --build airflow` and trigger the DAG. Do not commit the service-account key.
+
+Cloud Run deployment requires GCP billing to be enabled, even if usage stays within the free tier. Follow the deployment instructions in the CI/CD section only after the local project and tests work.
+
+### 7.11 Run tests and stop the project
+
+To run Python tests outside Docker on Windows, install Python 3.11 and Java 17 first, then use the virtual environment's Python directly:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m ruff check src tests airflow
+```
+
+Stop containers while keeping lakehouse files and named volumes:
+
+```powershell
+docker compose down
+```
+
+To stop optional profile services too, use:
+
+```powershell
+docker compose --profile producer --profile producer-live --profile orchestrate down
+```
+
+**Destructive cleanup:** `docker compose down -v` also removes named Docker volumes, including PostgreSQL and the Spark dependency cache. Removing `data/lakehouse` or `data/checkpoints` deletes local pipeline data/progress. Do this only when you intentionally want a completely fresh run; do not use it as a routine stop command.
 
 ---
 
@@ -293,13 +431,15 @@ make down          # stop;  make clean  # stop + delete data
 
 | Problem | Fix |
 |---|---|
-| Spark container exits with `OutOfMemory` | Give Docker 6 GB+; close other apps; keep `mem_limit: 3g` |
-| `Failed to find data source: kafka` | First-run JAR download failed (network). Run `make stream` again; the `ivy_cache` volume keeps downloaded files |
-| `Table does not exist` in Silver/Gold | Bronze had not committed yet. Restart: `docker compose restart spark` |
-| Redpanda unhealthy | `docker compose logs redpanda`; make sure port 19092 is free |
-| API returns 500 `Path does not exist` | Spark has not produced Gold yet; run the replay and wait ~1 minute |
-| Permission denied writing `/data` | Run `make init` (it does `chmod -R 777 data`) |
-| Open-Meteo returns 429 | You polled too often; use `--poll 300` or higher |
+| Port `8080` is already in use | In `docker-compose.yml`, change nginx's host mapping from `8080:80` to an unused port such as `8082:80`. Recreate nginx with `docker compose up -d nginx`, then use that port in browser URLs. |
+| Spark exits with `OutOfMemory` | Give Docker Desktop at least 6 GB RAM, close other memory-heavy apps, and check `docker compose logs --tail 100 spark`. |
+| Spark exits with `JAVA_GATEWAY_EXITED` or `invalid null input: name` | Rebuild the stream image with `docker compose up -d --build spark`. `Dockerfile.stream` creates a passwd entry for UID 50000, which Hadoop needs to identify the Spark user. |
+| Ivy reports a missing file under `/tmp/.ivy2/cache` or a cache permission error | If this is an old `ivy_cache` volume, repair it once, then restart Spark: `docker compose run --rm --no-deps --user 0:0 --entrypoint sh spark -c "mkdir -p /tmp/.ivy2/cache; chown -R 50000:0 /tmp/.ivy2; chmod -R ug+rwX /tmp/.ivy2"` followed by `docker compose up -d --build spark`. |
+| `Failed to find data source: kafka` | The first download of Spark JARs may have failed. Check `docker compose logs --tail 100 spark`, confirm internet access, and run `docker compose up -d --build spark` again. The `ivy_cache` volume retains successful downloads. |
+| A data endpoint returns `500` or `200` with `[]` | Check `docker compose ps spark` and `docker compose logs --tail 100 spark`. Wait for Spark's Gold tables to be created, then run the sample producer with `docker compose --profile producer run --rm --build producer`. `/health` can return `200` even when no air-quality data is ready yet. |
+| A city endpoint returns `404` | The API is running, but there is no latest row for that city. Check the spelling and wait for the replay to finish processing. |
+| Redpanda is not `healthy` | Run `docker compose logs --tail 100 redpanda` and make sure host port `19092` is free. |
+| Open-Meteo returns `429` | The source rate limit was reached. Stop extra producers and use the provided live polling interval (`300` seconds) or wait before retrying. |
 
 ---
 

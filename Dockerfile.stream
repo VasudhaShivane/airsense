@@ -2,6 +2,8 @@
 FROM python:3.11-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends openjdk-17-jre-headless procps \
     && rm -rf /var/lib/apt/lists/*
+RUN useradd --uid 50000 --gid 0 --no-create-home --home-dir /tmp airsense
+RUN mkdir -p /tmp/.ivy2 && chown -R 50000:0 /tmp/.ivy2
 ENV PYTHONUNBUFFERED=1 PYTHONPATH=/app/src HOME=/tmp IVY_DIR=/tmp/.ivy2
 WORKDIR /app
 COPY requirements-stream.txt .
